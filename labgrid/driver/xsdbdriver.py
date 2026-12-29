@@ -110,8 +110,16 @@ def _tcl_quote(value):
     return re.sub(r"([^\w./-])", r"\\\1", value)
 
 
+_ERROR_MARKER = "LG_XSDB_ERROR"
+_FALLBACK_LINES = 5
+
+
 def _format_xsdb_output(output):
-    """Extract xsdb's error message from captured PTY output without Tcl's stack trace."""
+    """Extract xsdb's error message from captured PTY output.
+
+    When _script() marks errors, return everything after the marker line.
+    Otherwise (e.g. xsdb crashed or failed to start), return the last few non-empty lines.
+    """
     if not output:
         return ""
     text = output.decode("utf-8", errors="replace") if isinstance(output, bytes) else str(output)
@@ -119,12 +127,13 @@ def _format_xsdb_output(output):
     lines = [line for line in lines if line]
     if not lines:
         return ""
-    head = []
-    for line in lines:
-        if line == "while executing":
+    for i in range(len(lines) - 1, -1, -1):
+        if lines[i] == _ERROR_MARKER:
+            after = lines[i + 1 :]
+            if after:
+                return "\n".join(after)
             break
-        head.append(line)
-    return "\n".join(head or lines)
+    return "\n".join(lines[-_FALLBACK_LINES:])
 
 
 class _XSDBError(subprocess.CalledProcessError):
@@ -174,15 +183,22 @@ class XSDBDriver(Driver, BootstrapProtocol):
         mf.sync_to_resource()
         return _tcl_quote(mf.get_remote_path())
 
-    def _script(self, commands):
-        return "\n".join(
-            [
-                SELECT_TCL,
-                "connect",
-                f"set cable [lg_find_cable {_tcl_quote(self.serial) if self.serial else '{}'} {self.timeout}]",
-                *commands,
+    def _script(self, commands, *, mark_errors=False):
+        body = [
+            "connect",
+            f"set cable [lg_find_cable {_tcl_quote(self.serial) if self.serial else '{}'} {self.timeout}]",
+            *commands,
+        ]
+        if mark_errors:
+            indented = "\n".join(body)
+            body = [
+                f"if {{[catch {{\n{indented}\n}} lg_err]}} {{",
+                f"    puts stderr {_ERROR_MARKER}",
+                "    puts stderr $lg_err",
+                "    exit 1",
+                "}",
             ]
-        )
+        return "\n".join([SELECT_TCL, *body])
 
     def _select(self, pattern):
         return f"lg_select $cable {{{pattern}}} {self.timeout}"
@@ -202,11 +218,11 @@ class XSDBDriver(Driver, BootstrapProtocol):
         return commands
 
     def _run(self, commands):
-        cmd = [self.tool, "-eval", self._script(commands)]
+        cmd = [self.tool, "-eval", self._script(commands, mark_errors=True)]
         try:
             processwrapper.check_wrapped_output(self.interface, cmd, print_on_silent_log=True)
         except subprocess.CalledProcessError as exc:
-            raise _XSDBError(exc.returncode, [self.tool], output=exc.output, stderr=exc.stderr) from exc
+            raise _XSDBError(exc.returncode, [self.tool], output=exc.output, stderr=exc.stderr) from None
 
     @Driver.check_active
     @step(args=["filename"])
@@ -247,4 +263,4 @@ class XSDBDriver(Driver, BootstrapProtocol):
         except subprocess.CalledProcessError as exc:
             raise _XSDBError(
                 exc.returncode, [self.tool, "-interactive"], output=exc.output, stderr=exc.stderr
-            ) from exc
+            ) from None

@@ -1,11 +1,13 @@
 import shutil
 import subprocess
+import traceback
 
 import pytest
 
 from labgrid.driver import XSDBDriver
 from labgrid.resource.remote import NetworkUSBDebugger
 from labgrid.resource.udev import USBDebugger
+from labgrid.strategy import StrategyError
 
 # Stand-in for xsdb: a real Tcl interpreter with the xsdb commands replaced by ones that record how they were called.
 # Boards show up as "targets" once LG_FAKE_POLLS target listings have been made.
@@ -62,8 +64,14 @@ proc targets {args} {
     }
     return $result
 }
-foreach cmd {connect fpga ps7_init ps7_post_config dow bpadd con} {
+foreach cmd {fpga ps7_init ps7_post_config dow bpadd con} {
     proc $cmd {args} "record $cmd {*}\$args"
+}
+proc connect {args} {
+    record connect {*}$args
+    if {[info exists ::env(LG_FAKE_CONNECT_ERROR)]} {
+        error $::env(LG_FAKE_CONNECT_ERROR)
+    }
 }
 proc rst {args} {
     record rst {*}$args
@@ -90,6 +98,10 @@ if {[lindex $argv 0] eq "-interactive"} {
     set argv [lrange $argv 1 end]
 }
 if {[lindex $argv 0] ne "-eval" || [llength $argv] != 2} { error "unexpected arguments: $argv" }
+if {[info exists env(LG_FAKE_BANNER)]} {
+    puts $env(LG_FAKE_BANNER)
+    flush stdout
+}
 eval [lindex $argv 1]
 """
 
@@ -390,7 +402,8 @@ def test_xsdb_failure_message_shows_output_not_script(xsdb, files, make_driver):
     assert "lg_find_cable" not in msg
     assert "while executing" not in msg
     assert "proc lg_cables" not in str(exc.cmd)
-    assert isinstance(exc.__cause__, subprocess.CalledProcessError)
+    assert exc.__cause__ is None
+    assert exc.__suppress_context__ is True
 
 
 def test_xsdb_failure_keeps_output_without_tcl_traceback(tmp_path, files, make_driver, monkeypatch):
@@ -408,7 +421,8 @@ def test_xsdb_failure_keeps_output_without_tcl_traceback(tmp_path, files, make_d
     assert exc.returncode == 7
     assert b"custom xsdb error" in exc.output
     assert str(exc) == "xsdb failed (exit status 7): custom xsdb error"
-    assert isinstance(exc.__cause__, subprocess.CalledProcessError)
+    assert exc.__cause__ is None
+    assert exc.__suppress_context__ is True
 
 
 def test_debug_failure_hides_script(xsdb, files, make_driver):
@@ -420,4 +434,84 @@ def test_debug_failure_hides_script(xsdb, files, make_driver):
     assert "exit status 1" in str(exc)
     assert "proc lg_cables" not in str(exc)
     assert "proc lg_cables" not in str(exc.cmd)
-    assert isinstance(exc.__cause__, subprocess.CalledProcessError)
+    assert exc.__cause__ is None
+    assert exc.__suppress_context__ is True
+
+
+def test_xsdb_failure_strips_banner_before_marker(xsdb, files, make_driver, monkeypatch):
+    banner = "\n".join(
+        [
+            "attempting to launch hw_server",
+            "****** Xilinx hw_server v2026.2",
+            "  **** Build date : Oct  1 2026",
+            "    ** Copyright 1986-2026 AMD, Inc.",
+            "INFO: hw_server application started",
+            "INFO: Use Ctrl-C to exit hw_server application",
+            "INFO: To connect to this hw_server instance use url: TCP:127.0.0.1:3121",
+            "WARNING: GDB server is listening on all interfaces",
+            "INFO: Done",
+        ]
+    )
+    monkeypatch.setenv("LG_FAKE_BANNER", banner)
+
+    with pytest.raises(subprocess.CalledProcessError) as excinfo:
+        make_driver(serial="NOSUCH", timeout=1).load_elf(files["app.elf"])
+
+    exc = excinfo.value
+    msg = str(exc)
+    assert b"attempting to launch hw_server" in exc.output
+    assert b"no board with JTAG cable serial NOSUCH found" in exc.output
+    assert msg == "xsdb failed (exit status 1): no board with JTAG cable serial NOSUCH found"
+    assert "hw_server" not in msg
+    assert "while executing" not in msg
+
+
+def test_xsdb_failure_without_marker_shows_tail(tmp_path, files, make_driver, monkeypatch):
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    tool = bindir / "xsdb"
+    lines = [f"line {i}" for i in range(1, 9)]
+    tool.write_text("#!/bin/sh\n" + "".join(f"echo '{line}'\n" for line in lines) + "exit 7\n")
+    tool.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bindir), prepend=":")
+
+    with pytest.raises(subprocess.CalledProcessError) as excinfo:
+        make_driver().load(files["design.bit"])
+
+    exc = excinfo.value
+    assert exc.returncode == 7
+    assert b"line 1" in exc.output
+    assert b"line 8" in exc.output
+    assert str(exc) == "xsdb failed (exit status 7): " + "\n".join(lines[-5:])
+
+
+def test_xsdb_failure_preserves_multiline_message(xsdb, files, make_driver, monkeypatch):
+    monkeypatch.setenv("LG_FAKE_BANNER", "attempting to launch hw_server")
+    monkeypatch.setenv("LG_FAKE_CONNECT_ERROR", "first error line\nsecond error line\nthird error line")
+
+    with pytest.raises(subprocess.CalledProcessError) as excinfo:
+        make_driver().load_elf(files["app.elf"])
+
+    exc = excinfo.value
+    msg = str(exc)
+    assert b"attempting to launch hw_server" in exc.output
+    assert msg == "xsdb failed (exit status 1): first error line\nsecond error line\nthird error line"
+    assert "hw_server" not in msg
+    assert "while executing" not in msg
+
+
+def test_xsdb_traceback_hides_script(xsdb, files, make_driver):
+    with pytest.raises(subprocess.CalledProcessError) as excinfo:
+        make_driver(serial="WRONG", timeout=1).load_elf(files["app.elf"])
+
+    exc = excinfo.value
+    tb = "".join(traceback.format_exception(exc))
+    assert "proc lg_" not in tb
+    assert "no board with JTAG cable serial WRONG found" in tb
+
+    try:
+        raise StrategyError("load failed") from exc
+    except StrategyError as wrapped:
+        wrapped_tb = "".join(traceback.format_exception(wrapped))
+    assert "proc lg_" not in wrapped_tb
+    assert "no board with JTAG cable serial WRONG found" in wrapped_tb
