@@ -102,6 +102,9 @@ if {[info exists env(LG_FAKE_BANNER)]} {
     puts $env(LG_FAKE_BANNER)
     flush stdout
 }
+if {[info exists env(LG_FAKE_PARTIAL_STDOUT)]} {
+    puts -nonewline $env(LG_FAKE_PARTIAL_STDOUT)
+}
 eval [lindex $argv 1]
 """
 
@@ -515,3 +518,23 @@ def test_xsdb_traceback_hides_script(xsdb, files, make_driver):
         wrapped_tb = "".join(traceback.format_exception(wrapped))
     assert "proc lg_" not in wrapped_tb
     assert "no board with JTAG cable serial WRONG found" in wrapped_tb
+
+
+def test_xsdb_failure_flushes_partial_stdout_and_records_error_info(xsdb, files, make_driver, monkeypatch):
+    monkeypatch.setenv("LG_FAKE_PARTIAL_STDOUT", "downloading 50%")
+    monkeypatch.setenv("LG_FAKE_CONNECT_ERROR", "cable disconnected")
+
+    with pytest.raises(subprocess.CalledProcessError) as excinfo:
+        make_driver().load_elf(files["app.elf"])
+
+    exc = excinfo.value
+    msg = str(exc)
+    assert msg == "xsdb failed (exit status 1): cable disconnected"
+    assert "downloading 50%" not in msg
+    assert "while executing" not in msg
+    assert b"downloading 50%" in exc.output
+    assert b"while executing" in exc.output
+    assert b"connect" in exc.output
+    tb = "".join(traceback.format_exception(exc))
+    assert "proc lg_" not in tb
+    assert "while executing" not in tb

@@ -193,6 +193,9 @@ class XSDBDriver(Driver, BootstrapProtocol):
             indented = "\n".join(body)
             body = [
                 f"if {{[catch {{\n{indented}\n}} lg_err]}} {{",
+                "    flush stdout",
+                "    puts stderr {}",
+                "    puts stderr $::errorInfo",
                 f"    puts stderr {_ERROR_MARKER}",
                 "    puts stderr $lg_err",
                 "    exit 1",
