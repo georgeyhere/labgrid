@@ -2654,8 +2654,10 @@ The reset also clears the FPGA, so applications using it need the bitstream pass
 ``load_elf()``.
 ``debug()`` takes the same arguments, stops at ``main`` and opens an interactive *xsdb* session.
 It is only available for local boards.
-If ``load_elf()`` or ``debug()`` sees a ``DAP`` target without an ``APU`` on the selected cable,
-it runs ``rst -srst`` on that ``DAP`` once to try to recover the debug port before continuing.
+If ``load_elf()`` or ``debug()`` sees a ``DAP`` target without an ``APU`` on the selected cable
+for about a second, it runs ``rst -srst`` on that ``DAP`` once to try to recover the debug port
+before continuing.
+This reset restarts the board and clears the FPGA.
 
 .. note::
   The driver selects the board by ``serial``, not by the bound resource.

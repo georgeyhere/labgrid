@@ -17,6 +17,10 @@ set selected_cable ""
 set target_cables {}
 set stuck [expr {[info exists env(LG_FAKE_STUCK)] ? $env(LG_FAKE_STUCK) : ""}]
 set unrecoverable [expr {[info exists env(LG_FAKE_UNRECOVERABLE)] ? $env(LG_FAKE_UNRECOVERABLE) : ""}]
+set stuck_polls [expr {[info exists env(LG_FAKE_STUCK_POLLS)] ? $env(LG_FAKE_STUCK_POLLS) : 0}]
+set recovery_polls [expr {[info exists env(LG_FAKE_RECOVERY_POLLS)] ? $env(LG_FAKE_RECOVERY_POLLS) : 0}]
+set apu_polls 0
+array set recovering {}
 proc targets {args} {
     if {$args ne "-target-properties"} {
         record targets $args
@@ -28,6 +32,19 @@ proc targets {args} {
     }
     incr ::polls
     if {$::polls <= $::env(LG_FAKE_POLLS)} { return {} }
+    incr ::apu_polls
+    if {$::stuck_polls > 0 && $::apu_polls > $::stuck_polls} {
+        set ::stuck {}
+    }
+    foreach serial [array names ::recovering] {
+        if {$::recovering($serial) <= 0} {
+            set idx [lsearch -exact $::stuck $serial]
+            if {$idx >= 0} { set ::stuck [lreplace $::stuck $idx $idx] }
+            unset ::recovering($serial)
+        } else {
+            incr ::recovering($serial) -1
+        }
+    }
     set result {}
     set ::target_cables {}
     set id 0
@@ -50,10 +67,19 @@ foreach cmd {connect fpga ps7_init ps7_post_config dow bpadd con} {
 }
 proc rst {args} {
     record rst {*}$args
-    if {$args eq "-srst" && $::selected_cable ni $::unrecoverable} {
-        set idx [lsearch -exact $::stuck $::selected_cable]
-        if {$idx >= 0} {
-            set ::stuck [lreplace $::stuck $idx $idx]
+    if {$args eq "-srst"} {
+        if {[info exists ::env(LG_FAKE_RST_ERROR)]} {
+            error $::env(LG_FAKE_RST_ERROR)
+        }
+        if {$::selected_cable ni $::unrecoverable} {
+            if {$::recovery_polls > 0} {
+                set ::recovering($::selected_cable) $::recovery_polls
+            } else {
+                set idx [lsearch -exact $::stuck $::selected_cable]
+                if {$idx >= 0} {
+                    set ::stuck [lreplace $::stuck $idx $idx]
+                }
+            }
         }
     }
 }
@@ -303,3 +329,48 @@ def test_two_boards_healthy_selected_ignores_other_stuck_board(xsdb, files, make
     calls = xsdb()
     assert "rst -srst" not in calls
     assert calls[:4] == ["connect", "targets 3", "rst -system", "targets 4"]
+
+
+def test_load_elf_reports_failing_dap_reset(xsdb, files, make_driver, monkeypatch):
+    monkeypatch.setenv("LG_FAKE_STUCK", BOARD)
+    monkeypatch.setenv("LG_FAKE_RST_ERROR", "srst not supported for target")
+
+    with pytest.raises(subprocess.CalledProcessError) as excinfo:
+        make_driver(serial=BOARD, timeout=1).load_elf(files["app.elf"])
+
+    out = excinfo.value.output
+    assert BOARD.encode() in out
+    assert b"rst -srst on DAP failed" in out
+    assert b"srst not supported for target" in out
+    assert b"power cycle" in out
+    assert xsdb() == ["connect", "targets 1", "rst -srst"]
+
+
+def test_dap_first_then_apu_does_not_issue_srst(xsdb, files, make_driver, monkeypatch):
+    monkeypatch.setenv("LG_FAKE_STUCK", BOARD)
+    monkeypatch.setenv("LG_FAKE_STUCK_POLLS", "2")
+
+    make_driver(serial=BOARD, timeout=2).load_elf(files["app.elf"])
+
+    calls = xsdb()
+    assert "rst -srst" not in calls
+    assert calls[:4] == ["connect", "targets 1", "rst -system", "targets 2"]
+
+
+def test_load_elf_restarts_deadline_after_dap_reset(xsdb, files, make_driver, monkeypatch):
+    monkeypatch.setenv("LG_FAKE_STUCK", BOARD)
+    monkeypatch.setenv("LG_FAKE_RECOVERY_POLLS", "1")
+
+    make_driver(serial=BOARD, timeout=1).load_elf(files["app.elf"])
+
+    assert xsdb() == [
+        "connect",
+        "targets 1",
+        "rst -srst",
+        "targets 1",
+        "rst -system",
+        "targets 2",
+        "rst -processor",
+        f"dow {files['app.elf']}",
+        "con",
+    ]

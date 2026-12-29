@@ -66,7 +66,9 @@ proc lg_select {cable pattern timeout} {
     }
 }
 proc lg_select_apu {cable timeout} {
-    set deadline [expr {[clock milliseconds] + $timeout * 1000}]
+    set now [clock milliseconds]
+    set deadline [expr {$now + $timeout * 1000}]
+    set reset_after [expr {$now + min(1000, $timeout * 1000)}]
     set reset_tried 0
     while 1 {
         set targets_list [targets -target-properties]
@@ -75,18 +77,23 @@ proc lg_select_apu {cable timeout} {
             targets $id
             return
         }
-        if {!$reset_tried} {
+        set now [clock milliseconds]
+        if {!$reset_tried && $now >= $reset_after} {
             set dap [lg_find_target $targets_list $cable DAP*]
             if {$dap ne ""} {
-                targets $dap
-                rst -srst
+                if {[catch {
+                    targets $dap
+                    rst -srst
+                } err]} {
+                    error "no target matching APU found on JTAG cable $cable; rst -srst on DAP failed ($err); a power cycle may be needed"
+                }
                 set reset_tried 1
                 set deadline [expr {[clock milliseconds] + $timeout * 1000}]
                 after 250
                 continue
             }
         }
-        if {[clock milliseconds] >= $deadline} {
+        if {$now >= $deadline} {
             if {$reset_tried} {
                 error "no target matching APU found on JTAG cable $cable after rst -srst on DAP; a power cycle may be needed"
             }
