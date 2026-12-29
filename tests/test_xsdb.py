@@ -374,3 +374,50 @@ def test_load_elf_restarts_deadline_after_dap_reset(xsdb, files, make_driver, mo
         f"dow {files['app.elf']}",
         "con",
     ]
+
+
+def test_xsdb_failure_message_shows_output_not_script(xsdb, files, make_driver):
+    with pytest.raises(subprocess.CalledProcessError) as excinfo:
+        make_driver(serial="WRONG", timeout=1).load_elf(files["app.elf"])
+
+    exc = excinfo.value
+    msg = str(exc)
+    assert exc.returncode == 1
+    assert b"no board with JTAG cable serial WRONG found" in exc.output
+    assert "no board with JTAG cable serial WRONG found" in msg
+    assert "exit status 1" in msg
+    assert "proc lg_cables" not in msg
+    assert "lg_find_cable" not in msg
+    assert "while executing" not in msg
+    assert "proc lg_cables" not in str(exc.cmd)
+    assert isinstance(exc.__cause__, subprocess.CalledProcessError)
+
+
+def test_xsdb_failure_keeps_output_without_tcl_traceback(tmp_path, files, make_driver, monkeypatch):
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    tool = bindir / "xsdb"
+    tool.write_text("#!/bin/sh\necho 'custom xsdb error'\nexit 7\n")
+    tool.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bindir), prepend=":")
+
+    with pytest.raises(subprocess.CalledProcessError) as excinfo:
+        make_driver().load(files["design.bit"])
+
+    exc = excinfo.value
+    assert exc.returncode == 7
+    assert b"custom xsdb error" in exc.output
+    assert str(exc) == "xsdb failed (exit status 7): custom xsdb error"
+    assert isinstance(exc.__cause__, subprocess.CalledProcessError)
+
+
+def test_debug_failure_hides_script(xsdb, files, make_driver):
+    with pytest.raises(subprocess.CalledProcessError) as excinfo:
+        make_driver(serial="WRONG", timeout=1).debug(files["app.elf"])
+
+    exc = excinfo.value
+    assert exc.returncode == 1
+    assert "exit status 1" in str(exc)
+    assert "proc lg_cables" not in str(exc)
+    assert "proc lg_cables" not in str(exc.cmd)
+    assert isinstance(exc.__cause__, subprocess.CalledProcessError)

@@ -110,6 +110,33 @@ def _tcl_quote(value):
     return re.sub(r"([^\w./-])", r"\\\1", value)
 
 
+def _format_xsdb_output(output):
+    """Extract xsdb's error message from captured PTY output without Tcl's stack trace."""
+    if not output:
+        return ""
+    text = output.decode("utf-8", errors="replace") if isinstance(output, bytes) else str(output)
+    lines = [line.strip() for line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n")]
+    lines = [line for line in lines if line]
+    if not lines:
+        return ""
+    head = []
+    for line in lines:
+        if line == "while executing":
+            break
+        head.append(line)
+    return "\n".join(head or lines)
+
+
+class _XSDBError(subprocess.CalledProcessError):
+    """CalledProcessError whose message shows xsdb's output instead of the generated Tcl script."""
+
+    def __str__(self):
+        detail = _format_xsdb_output(self.output)
+        if detail:
+            return f"xsdb failed (exit status {self.returncode}): {detail}"
+        return f"xsdb failed (exit status {self.returncode})"
+
+
 @target_factory.reg_driver
 @attr.s(eq=False)
 class XSDBDriver(Driver, BootstrapProtocol):
@@ -176,7 +203,10 @@ class XSDBDriver(Driver, BootstrapProtocol):
 
     def _run(self, commands):
         cmd = [self.tool, "-eval", self._script(commands)]
-        processwrapper.check_wrapped_output(self.interface, cmd, print_on_silent_log=True)
+        try:
+            processwrapper.check_wrapped_output(self.interface, cmd, print_on_silent_log=True)
+        except subprocess.CalledProcessError as exc:
+            raise _XSDBError(exc.returncode, [self.tool], output=exc.output, stderr=exc.stderr) from exc
 
     @Driver.check_active
     @step(args=["filename"])
@@ -212,4 +242,9 @@ class XSDBDriver(Driver, BootstrapProtocol):
             raise NotImplementedError("debug() is only supported for local boards")
 
         script = self._script(self._load_elf_commands(filename, bitstream, ps7_init, stop_at))
-        subprocess.run([self.tool, "-interactive", "-eval", script], check=True)
+        try:
+            subprocess.run([self.tool, "-interactive", "-eval", script], check=True)
+        except subprocess.CalledProcessError as exc:
+            raise _XSDBError(
+                exc.returncode, [self.tool, "-interactive"], output=exc.output, stderr=exc.stderr
+            ) from exc
