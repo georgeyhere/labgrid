@@ -13,24 +13,49 @@ FAKE_XSDB = r"""#!/usr/bin/env tclsh
 set log [open $env(LG_FAKE_LOG) a]
 proc record {args} { puts $::log $args; flush $::log }
 set polls 0
+set selected_cable ""
+set target_cables {}
+set stuck [expr {[info exists env(LG_FAKE_STUCK)] ? $env(LG_FAKE_STUCK) : ""}]
+set unrecoverable [expr {[info exists env(LG_FAKE_UNRECOVERABLE)] ? $env(LG_FAKE_UNRECOVERABLE) : ""}]
 proc targets {args} {
     if {$args ne "-target-properties"} {
         record targets $args
+        set tid [lindex $args 0]
+        if {[dict exists $::target_cables $tid]} {
+            set ::selected_cable [dict get $::target_cables $tid]
+        }
         return
     }
     incr ::polls
     if {$::polls <= $::env(LG_FAKE_POLLS)} { return {} }
     set result {}
+    set ::target_cables {}
     set id 0
     foreach serial $::env(LG_FAKE_BOARDS) {
-        foreach name {APU {ARM Cortex-A9 MPCore #0} {ARM Cortex-A9 MPCore #1} xc7z020} {
-            lappend result [dict create target_id [incr id] name $name jtag_cable_serial $serial]
+        if {$serial in $::stuck} {
+            set names {{DAP (AHB AP transaction error, DAP status 0x30000021)} xc7z020}
+        } else {
+            set names {APU {ARM Cortex-A9 MPCore #0} {ARM Cortex-A9 MPCore #1} xc7z020}
+        }
+        foreach name $names {
+            incr id
+            dict set ::target_cables $id $serial
+            lappend result [dict create target_id $id name $name jtag_cable_serial $serial]
         }
     }
     return $result
 }
-foreach cmd {connect rst fpga ps7_init ps7_post_config dow bpadd con} {
+foreach cmd {connect fpga ps7_init ps7_post_config dow bpadd con} {
     proc $cmd {args} "record $cmd {*}\$args"
+}
+proc rst {args} {
+    record rst {*}$args
+    if {$args eq "-srst" && $::selected_cable ni $::unrecoverable} {
+        set idx [lsearch -exact $::stuck $::selected_cable]
+        if {$idx >= 0} {
+            set ::stuck [lreplace $::stuck $idx $idx]
+        }
+    }
 }
 rename source tcl_source
 proc source {path} { record source $path }
@@ -194,3 +219,87 @@ def test_missing_file_fails_before_running_xsdb(xsdb, tmp_path, make_driver):
         make_driver().load_elf(str(tmp_path / "missing.elf"))
 
     assert xsdb() == []
+
+
+def test_load_elf_recovers_stuck_dap(xsdb, files, make_driver, monkeypatch):
+    monkeypatch.setenv("LG_FAKE_STUCK", BOARD)
+
+    make_driver(timeout=1).load_elf(files["app.elf"])
+
+    assert xsdb() == [
+        "connect",
+        "targets 1",
+        "rst -srst",
+        "targets 1",
+        "rst -system",
+        "targets 2",
+        "rst -processor",
+        f"dow {files['app.elf']}",
+        "con",
+    ]
+
+
+def test_debug_recovers_stuck_dap(xsdb, files, make_driver, monkeypatch):
+    monkeypatch.setenv("LG_FAKE_STUCK", BOARD)
+
+    make_driver(timeout=1).debug(files["app.elf"])
+
+    calls = xsdb()
+    assert calls[:5] == ["interactive", "connect", "targets 1", "rst -srst", "targets 1"]
+    assert calls[-2:] == ["bpadd main", "con -block -timeout 1"]
+
+
+def test_load_elf_fails_when_dap_reset_does_not_recover(xsdb, files, make_driver, monkeypatch):
+    monkeypatch.setenv("LG_FAKE_STUCK", BOARD)
+    monkeypatch.setenv("LG_FAKE_UNRECOVERABLE", BOARD)
+
+    with pytest.raises(subprocess.CalledProcessError) as excinfo:
+        make_driver(timeout=1).load_elf(files["app.elf"])
+
+    assert b"rst -srst" in excinfo.value.output
+    assert b"power cycle" in excinfo.value.output
+    assert xsdb() == ["connect", "targets 1", "rst -srst"]
+
+
+def test_healthy_board_does_not_issue_srst(xsdb, files, make_driver):
+    make_driver().load_elf(files["app.elf"])
+
+    assert "rst -srst" not in xsdb()
+
+
+def test_load_bitstream_ignores_stuck_dap(xsdb, files, make_driver, monkeypatch):
+    monkeypatch.setenv("LG_FAKE_STUCK", BOARD)
+
+    make_driver().load(files["design.bit"])
+
+    assert xsdb() == ["connect", "targets 2", f"fpga -file {files['design.bit']}"]
+
+
+def test_two_boards_only_resets_selected_stuck_board(xsdb, files, make_driver, monkeypatch):
+    monkeypatch.setenv("LG_FAKE_BOARDS", f"{OTHER_BOARD} {BOARD}")
+    monkeypatch.setenv("LG_FAKE_STUCK", f"{OTHER_BOARD} {BOARD}")
+
+    make_driver(serial=BOARD, timeout=1).load_elf(files["app.elf"])
+
+    assert xsdb() == [
+        "connect",
+        "targets 3",
+        "rst -srst",
+        "targets 3",
+        "rst -system",
+        "targets 4",
+        "rst -processor",
+        f"dow {files['app.elf']}",
+        "con",
+    ]
+
+
+def test_two_boards_healthy_selected_ignores_other_stuck_board(xsdb, files, make_driver, monkeypatch):
+    monkeypatch.setenv("LG_FAKE_BOARDS", f"{OTHER_BOARD} {BOARD}")
+    monkeypatch.setenv("LG_FAKE_STUCK", OTHER_BOARD)
+
+    make_driver(serial=BOARD, timeout=1).load_elf(files["app.elf"])
+
+    calls = xsdb()
+    assert "rst -srst" not in calls
+    assert calls[:4] == ["connect", "targets 3", "rst -system", "targets 4"]

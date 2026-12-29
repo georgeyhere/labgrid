@@ -44,17 +44,54 @@ proc lg_find_cable {serial timeout} {
     if {[llength $cables] != 1} { error "several boards found, set serial to one of: $cables" }
     return [lindex $cables 0]
 }
+proc lg_find_target {targets_list cable pattern} {
+    foreach props $targets_list {
+        if {[dict exists $props jtag_cable_serial] && [dict get $props jtag_cable_serial] eq $cable
+            && [string match $pattern [dict get $props name]]} {
+            return [dict get $props target_id]
+        }
+    }
+    return ""
+}
 proc lg_select {cable pattern timeout} {
     set deadline [expr {[clock milliseconds] + $timeout * 1000}]
     while 1 {
-        foreach props [targets -target-properties] {
-            if {[dict exists $props jtag_cable_serial] && [dict get $props jtag_cable_serial] eq $cable
-                && [string match $pattern [dict get $props name]]} {
-                targets [dict get $props target_id]
-                return
-            }
+        set id [lg_find_target [targets -target-properties] $cable $pattern]
+        if {$id ne ""} {
+            targets $id
+            return
         }
         if {[clock milliseconds] >= $deadline} { error "no target matching $pattern found on JTAG cable $cable" }
+        after 250
+    }
+}
+proc lg_select_apu {cable timeout} {
+    set deadline [expr {[clock milliseconds] + $timeout * 1000}]
+    set reset_tried 0
+    while 1 {
+        set targets_list [targets -target-properties]
+        set id [lg_find_target $targets_list $cable APU]
+        if {$id ne ""} {
+            targets $id
+            return
+        }
+        if {!$reset_tried} {
+            set dap [lg_find_target $targets_list $cable DAP*]
+            if {$dap ne ""} {
+                targets $dap
+                rst -srst
+                set reset_tried 1
+                set deadline [expr {[clock milliseconds] + $timeout * 1000}]
+                after 250
+                continue
+            }
+        }
+        if {[clock milliseconds] >= $deadline} {
+            if {$reset_tried} {
+                error "no target matching APU found on JTAG cable $cable after rst -srst on DAP; a power cycle may be needed"
+            }
+            error "no target matching APU found on JTAG cable $cable"
+        }
         after 250
     }
 }
@@ -118,7 +155,7 @@ class XSDBDriver(Driver, BootstrapProtocol):
 
     def _load_elf_commands(self, filename, bitstream, ps7_init, stop_at):
         elf = self._sync(filename)
-        commands = [self._select("APU"), "rst -system"]
+        commands = [f"lg_select_apu $cable {self.timeout}", "rst -system"]
         if bitstream is not None:
             commands += [self._select("xc7*"), f"fpga -file {self._sync(bitstream)}"]
         if ps7_init is not None:
