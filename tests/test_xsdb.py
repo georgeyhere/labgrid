@@ -1,0 +1,196 @@
+import shutil
+import subprocess
+
+import pytest
+
+from labgrid.driver import XSDBDriver
+from labgrid.resource.remote import NetworkUSBDebugger
+from labgrid.resource.udev import USBDebugger
+
+# Stand-in for xsdb: a real Tcl interpreter with the xsdb commands replaced by ones that record how they were called.
+# Boards show up as "targets" once LG_FAKE_POLLS target listings have been made.
+FAKE_XSDB = r"""#!/usr/bin/env tclsh
+set log [open $env(LG_FAKE_LOG) a]
+proc record {args} { puts $::log $args; flush $::log }
+set polls 0
+proc targets {args} {
+    if {$args ne "-target-properties"} {
+        record targets $args
+        return
+    }
+    incr ::polls
+    if {$::polls <= $::env(LG_FAKE_POLLS)} { return {} }
+    set result {}
+    set id 0
+    foreach serial $::env(LG_FAKE_BOARDS) {
+        foreach name {APU {ARM Cortex-A9 MPCore #0} {ARM Cortex-A9 MPCore #1} xc7z020} {
+            lappend result [dict create target_id [incr id] name $name jtag_cable_serial $serial]
+        }
+    }
+    return $result
+}
+foreach cmd {connect rst fpga ps7_init ps7_post_config dow bpadd con} {
+    proc $cmd {args} "record $cmd {*}\$args"
+}
+rename source tcl_source
+proc source {path} { record source $path }
+if {[lindex $argv 0] eq "-interactive"} {
+    record interactive
+    set argv [lrange $argv 1 end]
+}
+if {[lindex $argv 0] ne "-eval" || [llength $argv] != 2} { error "unexpected arguments: $argv" }
+eval [lindex $argv 1]
+"""
+
+BOARD = "210351A00001A"
+OTHER_BOARD = "210351A00002A"
+
+
+@pytest.fixture
+def xsdb(tmp_path, monkeypatch):
+    if not shutil.which("tclsh"):
+        pytest.skip("tclsh not available")
+
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    tool = bindir / "xsdb"
+    tool.write_text(FAKE_XSDB)
+    tool.chmod(0o755)
+    log = tmp_path / "xsdb.log"
+    log.touch()
+    monkeypatch.setenv("PATH", str(bindir), prepend=":")
+    monkeypatch.setenv("LG_FAKE_LOG", str(log))
+    monkeypatch.setenv("LG_FAKE_BOARDS", BOARD)
+    monkeypatch.setenv("LG_FAKE_POLLS", "0")
+    return lambda: log.read_text().splitlines()
+
+
+@pytest.fixture
+def files(tmp_path):
+    paths = {}
+    for name in ("design.bit", "ps7_init.tcl", "app.elf"):
+        path = tmp_path / name
+        path.touch()
+        paths[name] = str(path)
+    return paths
+
+
+@pytest.fixture
+def make_driver(target):
+    def make(**kwargs):
+        r = USBDebugger(target, name=None, match={"sys_name": "1-12"})
+        r.avail = True
+        d = XSDBDriver(target, name=None, **kwargs)
+        target.activate(d)
+        return d
+
+    return make
+
+
+def test_load_programs_bitstream(xsdb, files, make_driver):
+    make_driver().load(files["design.bit"])
+
+    assert xsdb() == ["connect", "targets 4", f"fpga -file {files['design.bit']}"]
+
+
+def test_load_without_bitstream_raises(make_driver):
+    with pytest.raises(ValueError, match="No bitstream"):
+        make_driver().load()
+
+
+def test_load_elf_runs_full_sequence(xsdb, files, make_driver):
+    make_driver().load_elf(files["app.elf"], bitstream=files["design.bit"], ps7_init=files["ps7_init.tcl"])
+
+    assert xsdb() == [
+        "connect",
+        "targets 1",
+        "rst -system",
+        "targets 4",
+        f"fpga -file {files['design.bit']}",
+        "targets 1",
+        f"source {files['ps7_init.tcl']}",
+        "ps7_init",
+        "ps7_post_config",
+        "targets 2",
+        "rst -processor",
+        f"dow {files['app.elf']}",
+        "con",
+    ]
+
+
+def test_load_elf_stops_at_symbol(xsdb, files, make_driver):
+    make_driver().load_elf(files["app.elf"], stop_at="main")
+
+    assert xsdb()[-3:] == [f"dow {files['app.elf']}", "bpadd main", "con -block -timeout 10"]
+
+
+def test_waits_for_board_to_appear(xsdb, files, make_driver, monkeypatch):
+    monkeypatch.setenv("LG_FAKE_POLLS", "3")
+
+    make_driver().load(files["design.bit"])
+
+    assert "targets 4" in xsdb()
+
+
+@pytest.mark.parametrize("serial", [BOARD, BOARD[:-1]], ids=["xsdb serial", "USB serial"])
+def test_serial_selects_board(xsdb, files, make_driver, monkeypatch, serial):
+    monkeypatch.setenv("LG_FAKE_BOARDS", f"{OTHER_BOARD} {BOARD}")
+
+    make_driver(serial=serial).load(files["design.bit"])
+
+    assert "targets 8" in xsdb()
+
+
+def test_unknown_serial_fails_without_touching_boards(xsdb, files, make_driver):
+    with pytest.raises(subprocess.CalledProcessError) as excinfo:
+        make_driver(serial="WRONG", timeout=1).load_elf(files["app.elf"])
+
+    assert b"no board with JTAG cable serial WRONG found" in excinfo.value.output
+    assert xsdb() == ["connect"]
+
+
+def test_several_boards_need_a_serial(xsdb, files, make_driver, monkeypatch):
+    monkeypatch.setenv("LG_FAKE_BOARDS", f"{OTHER_BOARD} {BOARD}")
+
+    with pytest.raises(subprocess.CalledProcessError) as excinfo:
+        make_driver(timeout=2).load(files["design.bit"])
+
+    assert b"several boards found" in excinfo.value.output
+    assert xsdb() == ["connect"]
+
+
+def test_paths_are_not_interpreted_as_tcl(xsdb, tmp_path, make_driver):
+    path = tmp_path / "a b [exit 3] $x {.bit"
+    path.touch()
+
+    make_driver().load(str(path))
+
+    assert str(path) in xsdb()[-1].replace("\\", "")
+
+
+def test_debug_opens_interactive_session_stopped_at_main(xsdb, files, make_driver):
+    make_driver().debug(files["app.elf"])
+
+    calls = xsdb()
+    assert calls[0] == "interactive"
+    assert calls[-2:] == ["bpadd main", "con -block -timeout 10"]
+
+
+def test_debug_rejects_remote_boards(target, files, mocker):
+    mocker.patch("labgrid.resource.remote.RemotePlaceManager.poll")
+    r = NetworkUSBDebugger(
+        target, name=None, host="exporter", busnum=1, devnum=2, path="1-12", vendor_id=0x0403, model_id=0x6010
+    )
+    r.avail = True
+    d = XSDBDriver(target, name=None)
+    target.activate(d)
+
+    with pytest.raises(NotImplementedError):
+        d.debug(files["app.elf"])
+
+
+def test_missing_file_fails_before_running_xsdb(xsdb, tmp_path, make_driver):
+    with pytest.raises(FileNotFoundError):
+        make_driver().load_elf(str(tmp_path / "missing.elf"))
+
+    assert xsdb() == []

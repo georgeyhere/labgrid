@@ -1,0 +1,5 @@
+---
+features:
+  - |
+    The new `XSDBDriver` allows loading and debugging bitstreams and bare-metal
+    applications on AMD/Xilinx Zynq-7000 boards via xsdb.

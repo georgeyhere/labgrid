@@ -195,6 +195,10 @@ TOOLS KEYS
     Path to the uuu-loader binary, used by the UUUDriver.
     See: https://github.com/nxp-imx/mfgtools
 
+``xsdb``
+    Path to the xsdb binary, used by the XSDBDriver.
+    See: https://docs.amd.com/r/en-US/ug1725-xsdb-reference-guide
+
 ``ykushcmd``
     Path to the ykushcmd binary, used by the YKUSHPowerDriver.
     See: https://github.com/Yepkit/ykush

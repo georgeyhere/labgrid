@@ -10,6 +10,7 @@ from .fastbootdriver import AndroidFastbootDriver
 from .dfudriver import DFUDriver
 from .openocddriver import OpenOCDDriver
 from .openfpgaloaderdriver import OpenFPGALoaderDriver
+from .xsdbdriver import XSDBDriver
 from .quartushpsdriver import QuartusHPSDriver
 from .flashromdriver import FlashromDriver
 from .onewiredriver import OneWirePIODriver

@@ -1147,6 +1147,7 @@ Arguments:
 Used by:
   - `OpenOCDDriver`_
   - `OpenFPGALoaderDriver`_
+  - `XSDBDriver`_
 
 NetworkUSBDebugger
 ~~~~~~~~~~~~~~~~~~
@@ -2613,6 +2614,53 @@ Arguments:
     of the bitstream, if not specified when calling ``load()``
   - board (str): optional, the FPGA board identifier
   - frequency (int): optional, force a non-default programmer frequency in Hz
+
+XSDBDriver
+~~~~~~~~~~
+An :any:`XSDBDriver` controls the Xilinx System Debugger (*xsdb*), which is part of AMD Vitis, to
+load and debug bitstreams and bare-metal applications on Zynq-7000 boards.
+
+Binds to:
+  interface:
+    - `USBDebugger`_
+    - NetworkUSBDebugger
+
+Implements:
+  - :any:`BootstrapProtocol`
+
+.. code-block:: yaml
+
+  XSDBDriver:
+    image: 'bitstreamkey'
+    serial: '210351A00001'
+
+Arguments:
+  - image (str): optional, key in :ref:`images <labgrid-device-config-images>` containing the path
+    of the bitstream, if not specified when calling ``load()``
+  - serial (str): optional, serial number of the board's JTAG cable, required if several boards are
+    connected
+  - timeout (int, default=10): optional, time in seconds to wait for the board and for a breakpoint
+    to be reached
+
+``load()`` only programs the FPGA.
+``load_elf()`` resets the board, then loads and starts an application.
+The bitstream and the ``ps7_init.tcl`` from the hardware export can be passed along:
+
+.. code-block:: python
+
+  xsdb.load_elf("app.elf", bitstream="design.bit", ps7_init="ps7_init.tcl")
+
+The reset also clears the FPGA, so applications using it need the bitstream passed to
+``load_elf()``.
+``debug()`` takes the same arguments, stops at ``main`` and opens an interactive *xsdb* session.
+It is only available for local boards.
+
+.. note::
+  The driver selects the board by ``serial``, not by the bound resource.
+
+.. note::
+  *xsdb* starts a *hw_server* in the background if none is running. While it runs, its GDB servers
+  are reachable from the network.
 
 QuartusHPSDriver
 ~~~~~~~~~~~~~~~~
